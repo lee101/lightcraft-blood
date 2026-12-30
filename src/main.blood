@@ -1,0 +1,293 @@
+namespace lightcraft_blood
+
+priv fn usage() -> str {
+    "lightcraft-blood 0.1.0 | Pure Blood Non-Destructive Photo Development\n\nCommands:\n  --develop [--scene alpine|sunset|checker|forest] [--preset neutral|golden|vivid|moody|bw] [--recipe PATH.json] [--width N] [--height N] [--out PATH.png] [--ppm PATH.ppm] [--before-after PATH.png] [--recipe-out PATH.json]\n  --self-test-ui [--out-dir DIR]   Render deterministic test scenes & before/after strips (PNG + PPM) for visualbench\n  --bench [--width N] [--height N] [--iters N]   Run deterministic develop pipeline benchmark\n  --help                           Show this help\n"
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn write_image_file(path: str, img: ImageU8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = if path.ends_with(".ppm") {
+        encode_ppm(img)
+    } else {
+        encode_png(img)
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Offline dry-run AI transport used by `--self-test-ui` to verify consent gating
+/// and provider routing with zero ambient network access.
+priv layer OfflineDryRunAiHttp: AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        let _ = auth_header
+        let _ = auth_value
+        let _ = body
+        HttpResponse {
+            status: 200,
+            body: "{\"id\":\"dryrun-ok\",\"url\":\"dryrun://$url\"}",
+        }
+    }
+}
+
+priv fn run_self_test_studio_checks() -> str {
+    // 1. Exercise bounded EditHistory (push, undo, redo, labels, dirty/saved)
+    let hist = EditHistory.with_limit(DevelopRecipe.neutral(), 16)
+    hist.push("Preset: Golden Hour", DevelopRecipe.golden_hour())
+    hist.push("Preset: Vivid Landscape", DevelopRecipe.vivid_landscape())
+    let u_len = hist.undo_len()
+    let u_lbl = hist.undo_label() ?? ""
+    let can_u = hist.can_undo()
+    let _ = hist.undo()
+    let r_lbl = hist.redo_label() ?? ""
+    let can_r = hist.can_redo()
+    let _ = hist.redo()
+    let dirty_before = hist.is_dirty()
+    hist.mark_saved()
+    let dirty_after = hist.is_dirty()
+
+    // 2. Exercise ConsentLedger & all 3 AI providers offline (zero network)
+    let ledger = ConsentLedger.new()
+    let op = AiConnection.openpaths("studio-op")
+    let mg = AiConnection.manifoldgen("studio-mg")
+    let nw = AiConnection.netwrck("studio-nw")
+    let req = AiJobRequest {
+        action: .EnhanceDetail,
+        prompt: "natural micro-contrast",
+        width: 320,
+        height: 200,
+        source_image_ref: .None,
+    }
+    let blocked_ok = false
+    let providers_ok: u64 = 0
+    provide { OfflineDryRunAiHttp } {
+        let pre = try submit_ai_job(op, ledger, "dry-key", req)
+        blocked_ok = pre.is_err()
+
+        ledger.approve(op.id)
+        ledger.approve(mg.id)
+        ledger.approve(nw.id)
+        if (try submit_ai_job(op, ledger, "dry-key", req)).is_ok() { providers_ok += 1 }
+        if (try submit_ai_job(mg, ledger, "dry-key", req)).is_ok() { providers_ok += 1 }
+        if (try submit_ai_job(nw, ledger, "dry-key", req)).is_ok() { providers_ok += 1 }
+        ledger.revoke(nw.id)
+    }
+    let approved_rem = ledger.approved_count()
+
+    "history(undo_len=$u_len,can_u=$can_u,can_r=$can_r,u=$u_lbl,r=$r_lbl,dirty=$dirty_before->$dirty_after) ai(consent_gate=$blocked_ok,providers=$providers_ok/3,approved=$approved_rem)"
+}
+
+priv fn cmd_develop(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let scene_name = "alpine"
+    let preset_name = "golden"
+    let recipe_in = ""
+    let width: u32 = 320
+    let height: u32 = 200
+    let out_path = ""
+    let ppm_path = ""
+    let ba_path = ""
+    let recipe_out = ""
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--scene" && i + 1 < args.len() {
+            scene_name = args[i + 1].clone()
+            i += 2
+        } else if flag == "--preset" && i + 1 < args.len() {
+            preset_name = args[i + 1].clone()
+            i += 2
+        } else if flag == "--recipe" && i + 1 < args.len() {
+            recipe_in = args[i + 1].clone()
+            i += 2
+        } else if flag == "--width" && i + 1 < args.len() {
+            width = parse_u64_or(args[i + 1], 320).to_u32()
+            i += 2
+        } else if flag == "--height" && i + 1 < args.len() {
+            height = parse_u64_or(args[i + 1], 200).to_u32()
+            i += 2
+        } else if flag == "--out" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if flag == "--ppm" && i + 1 < args.len() {
+            ppm_path = args[i + 1].clone()
+            i += 2
+        } else if flag == "--before-after" && i + 1 < args.len() {
+            ba_path = args[i + 1].clone()
+            i += 2
+        } else if flag == "--recipe-out" && i + 1 < args.len() {
+            recipe_out = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let kind = SceneKind.parse(scene_name)
+    let recipe = if !recipe_in.is_empty() {
+        let txt = std.sys.Fs.read_text(recipe_in) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("lightcraft-blood: failed to read recipe $recipe_in")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("lightcraft-blood: recipe $recipe_in is not valid UTF-8")
+                return 1
+            },
+        }
+        recipe_from_json(txt) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("lightcraft-blood: recipe $recipe_in is not valid JSON")
+                return 1
+            },
+        }
+    } else {
+        DevelopRecipe.preset_by_name(preset_name)
+    }
+
+    let src = render_scene(kind, width, height)
+    let dev = develop_image(src, recipe)
+    let (mr, mg, mb) = dev.mean_rgb()
+
+    if !out_path.is_empty() {
+        write_image_file(out_path, dev)?
+    }
+    if !ppm_path.is_empty() {
+        std.sys.Fs.write(ppm_path, encode_ppm(dev))?
+    }
+    if !ba_path.is_empty() {
+        let strip = render_before_after(src, recipe, .SideBySide)
+        write_image_file(ba_path, strip)?
+    }
+    if !recipe_out.is_empty() {
+        std.sys.write_text(recipe_out, recipe_to_json(recipe))?
+    }
+
+    let line = "develop scene=${kind.name()} preset=${recipe.name} size=${dev.width}x${dev.height} mean_rgb=(${std.f64.round(mr)},${std.f64.round(mg)},${std.f64.round(mb)})\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+    0
+}
+
+priv fn cmd_self_test_ui(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out_dir = "visualbench/blood"
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--out-dir" && i + 1 < args.len() {
+            out_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    // Render 6 deterministic visualbench scenes + before/after strips (PNG + PPM)
+    let w: u32 = 320
+    let h: u32 = 200
+
+    let alpine = render_scene(.AlpineLake, w, h)
+    let sunset = render_scene(.OceanSunset, w, h)
+    let checker = render_scene(.ColorChecker, w, h)
+    let forest = render_scene(.MistyForest, w, h)
+
+    // 1. Alpine Lake — Vivid Landscape develop
+    let alpine_vivid = develop_image(alpine, DevelopRecipe.vivid_landscape())
+    write_image_file("$out_dir/alpine-vivid.png", alpine_vivid)?
+    write_image_file("$out_dir/alpine-vivid.ppm", alpine_vivid)?
+
+    // 2. Alpine Lake — Before/After Side-by-Side strip
+    let alpine_ba = render_before_after(alpine, DevelopRecipe.vivid_landscape(), .SideBySide)
+    write_image_file("$out_dir/alpine-before-after.png", alpine_ba)?
+
+    // 3. Ocean Sunset — Golden Hour develop
+    let sunset_golden = develop_image(sunset, DevelopRecipe.golden_hour())
+    write_image_file("$out_dir/sunset-golden.png", sunset_golden)?
+
+    // 4. Ocean Sunset — Split Vertical Before/After
+    let sunset_split = render_before_after(sunset, DevelopRecipe.golden_hour(), .SplitVertical)
+    write_image_file("$out_dir/sunset-split.png", sunset_split)?
+
+    // 5. ColorChecker — Neutral calibration reference + Auto-Develop strip
+    let checker_auto = render_before_after(checker, suggest_auto_develop(checker), .SideBySide)
+    write_image_file("$out_dir/checker-auto-strip.png", checker_auto)?
+
+    // 6. Misty Forest — Moody Cinema with crop & straighten (3.5 deg)
+    let moody = DevelopRecipe.moody_cinema()
+    moody.crop = CropRect { x: 0.05, y: 0.05, w: 0.90, h: 0.90, straighten_deg: 3.5 }
+    let forest_moody = develop_image(forest, moody)
+    write_image_file("$out_dir/forest-moody-crop.png", forest_moody)?
+
+    // Write & round-trip sample recipe JSON
+    let sample_json = recipe_to_json(DevelopRecipe.golden_hour())
+    std.sys.write_text("$out_dir/sample-recipe.json", sample_json)?
+    let rt_ok = (try recipe_from_json(sample_json)).is_ok()
+
+    let studio_summary = run_self_test_studio_checks()
+    let msg = "self-test-ui: rendered 6 PNG screens + 1 PPM + recipe JSON (roundtrip=$rt_ok) to $out_dir | $studio_summary\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+    0
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let width: u32 = 256
+    let height: u32 = 160
+    let iters: u64 = 5
+
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--width" && i + 1 < args.len() {
+            width = parse_u64_or(args[i + 1], 256).to_u32()
+            i += 2
+        } else if args[i] == "--height" && i + 1 < args.len() {
+            height = parse_u64_or(args[i + 1], 160).to_u32()
+            i += 2
+        } else if args[i] == "--iters" && i + 1 < args.len() {
+            iters = parse_u64_or(args[i + 1], 5)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let src = render_scene(.AlpineLake, width, height)
+    let recipe = DevelopRecipe.golden_hour()
+    let checksum: u64 = 0
+    let k: u64 = 0
+    while k < iters {
+        let out = develop_image(src, recipe)
+        let hist = compute_histogram(out)
+        checksum += hist.total_pixels + out.pixels[0].r.to_u64()
+        k += 1
+    }
+    let total_px = width.to_u64() * height.to_u64() * iters
+    let msg = "bench: ${iters} iters x ${width}x${height} (${total_px} pixels developed) checksum=${checksum}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage()))?
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "--develop" {
+            return cmd_develop(args)?
+        }
+        if cmd == "--self-test-ui" {
+            return cmd_self_test_ui(args)?
+        }
+        if cmd == "--bench" {
+            return cmd_bench(args)?
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(usage()))?
+        0
+    }
+}

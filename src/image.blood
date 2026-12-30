@@ -1,0 +1,336 @@
+namespace lightcraft_blood
+
+/// Scene-referred linear RGB pixel (HDR headroom > 1.0 allowed).
+@derive(Copy, std.Eq, std.Json)
+pub struct Rgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+pub fn Rgb.new(r: f64, g: f64, b: f64) -> Rgb {
+    Rgb { r, g, b }
+}
+
+pub fn Rgb.black() -> Rgb {
+    Rgb { r: 0.0, g: 0.0, b: 0.0 }
+}
+
+pub fn Rgb.luma(c: Rgb) -> f64 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+pub fn Rgb.scale(c: Rgb, s: f64) -> Rgb {
+    Rgb { r: c.r * s, g: c.g * s, b: c.b * s }
+}
+
+pub fn Rgb.add(a: Rgb, b: Rgb) -> Rgb {
+    Rgb { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+pub fn Rgb.lerp(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let k = std.f64.clamp(t, 0.0, 1.0)
+    Rgb {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+    }
+}
+
+/// Display-referred 8-bit sRGB pixel.
+@derive(Copy, std.Eq, std.Json)
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+pub fn Rgb8.new(r: u8, g: u8, b: u8) -> Rgb8 {
+    Rgb8 { r, g, b }
+}
+
+pub fn srgb_to_linear(u: f64) -> f64 {
+    let c = std.f64.clamp(u, 0.0, 1.0)
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn linear_to_srgb(u: f64) -> f64 {
+    let c = std.f64.clamp(u, 0.0, 1.0)
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+pub fn to_u8_channel(v: f64) -> u8 {
+    std.f64.round(std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u8()
+}
+
+pub fn rgb_linear_to_srgb8(c: Rgb) -> Rgb8 {
+    Rgb8 {
+        r: to_u8_channel(linear_to_srgb(c.r)),
+        g: to_u8_channel(linear_to_srgb(c.g)),
+        b: to_u8_channel(linear_to_srgb(c.b)),
+    }
+}
+
+pub fn rgb8_to_linear(c: Rgb8) -> Rgb {
+    Rgb {
+        r: srgb_to_linear(c.r.to_f64() / 255.0),
+        g: srgb_to_linear(c.g.to_f64() / 255.0),
+        b: srgb_to_linear(c.b.to_f64() / 255.0),
+    }
+}
+
+/// Linear floating-point RGB image buffer (scene-referred).
+pub struct ImageF64 {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<Rgb>,
+}
+
+pub fn ImageF64.new(width: u32, height: u32) -> ImageF64 {
+    let n = width.to_u64() * height.to_u64()
+    ImageF64 {
+        width,
+        height,
+        pixels: Vec.filled<Rgb>(n, Rgb.black()),
+    }
+}
+
+pub fn ImageF64.get(img: ImageF64, x: u32, y: u32) -> Rgb {
+    let cx = if x >= img.width { img.width - 1 } else { x }
+    let cy = if y >= img.height { img.height - 1 } else { y }
+    let idx = cy.to_u64() * img.width.to_u64() + cx.to_u64()
+    img.pixels[idx]
+}
+
+pub fn ImageF64.set(mut img: ImageF64, x: u32, y: u32, c: Rgb) {
+    if x < img.width && y < img.height {
+        let idx = y.to_u64() * img.width.to_u64() + x.to_u64()
+        img.pixels[idx] = c
+    }
+}
+
+pub fn ImageF64.sample_bilinear(img: ImageF64, fx: f64, fy: f64) -> Rgb {
+    if img.width == 0 || img.height == 0 {
+        return Rgb.black()
+    }
+    let max_x = (img.width - 1).to_f64()
+    let max_y = (img.height - 1).to_f64()
+    let cx = std.f64.clamp(fx, 0.0, max_x)
+    let cy = std.f64.clamp(fy, 0.0, max_y)
+    let x0 = std.f64.floor(cx).to_u32()
+    let y0 = std.f64.floor(cy).to_u32()
+    let x1 = if x0 + 1 < img.width { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < img.height { y0 + 1 } else { y0 }
+    let tx = cx - x0.to_f64()
+    let ty = cy - y0.to_f64()
+    let top = Rgb.lerp(img.get(x0, y0), img.get(x1, y0), tx)
+    let bot = Rgb.lerp(img.get(x0, y1), img.get(x1, y1), tx)
+    Rgb.lerp(top, bot, ty)
+}
+
+pub fn ImageF64.mean_luma(img: ImageF64) -> f64 {
+    let n = img.pixels.len()
+    if n == 0 {
+        return 0.0
+    }
+    let sum = 0.0
+    let i: u64 = 0
+    while i < n {
+        sum += img.pixels[i].luma()
+        i += 1
+    }
+    sum / n.to_f64()
+}
+
+/// 8-bit sRGB image buffer (display-referred).
+pub struct ImageU8 {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<Rgb8>,
+}
+
+pub fn ImageU8.new(width: u32, height: u32) -> ImageU8 {
+    let n = width.to_u64() * height.to_u64()
+    ImageU8 {
+        width,
+        height,
+        pixels: Vec.filled<Rgb8>(n, Rgb8.new(0, 0, 0)),
+    }
+}
+
+pub fn ImageU8.get(img: ImageU8, x: u32, y: u32) -> Rgb8 {
+    let cx = if x >= img.width { img.width - 1 } else { x }
+    let cy = if y >= img.height { img.height - 1 } else { y }
+    let idx = cy.to_u64() * img.width.to_u64() + cx.to_u64()
+    img.pixels[idx]
+}
+
+pub fn ImageU8.set(mut img: ImageU8, x: u32, y: u32, c: Rgb8) {
+    if x < img.width && y < img.height {
+        let idx = y.to_u64() * img.width.to_u64() + x.to_u64()
+        img.pixels[idx] = c
+    }
+}
+
+pub fn ImageU8.mean_rgb(img: ImageU8) -> (f64, f64, f64) {
+    let n = img.pixels.len()
+    if n == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let i: u64 = 0
+    while i < n {
+        let p = img.pixels[i]
+        sr += p.r.to_f64()
+        sg += p.g.to_f64()
+        sb += p.b.to_f64()
+        i += 1
+    }
+    let d = n.to_f64()
+    (sr / d, sg / d, sb / d)
+}
+
+/// Encode an `ImageU8` as a binary PPM (P6) byte vector.
+pub fn encode_ppm(img: ImageU8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + img.width.to_u64() * img.height.to_u64() * 3)
+    out.push_str("P6\n${img.width} ${img.height}\n255\n")
+    let i: u64 = 0
+    let n = img.pixels.len()
+    while i < n {
+        let p = img.pixels[i]
+        out.push_byte(p.r)
+        out.push_byte(p.g)
+        out.push_byte(p.b)
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            b += 1
+        }
+        i += 1
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+priv fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1
+    let s2: u32 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521
+        s2 = (s2 + s1) % 65521
+        i += 1
+    }
+    (s2 << 16) | s1
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: str, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4 + payload.len())
+    crc_buf.push_str(chunk_type)
+    crc_buf.push_bytes(payload)
+    let crc = crc32_ieee(crc_buf.view_of())
+    out.push_str(chunk_type)
+    out.push_bytes(payload)
+    out.push_u32_be(crc)
+}
+
+/// Encode an `ImageU8` as a valid pure-Blood RGB PNG (8-bit, stored-deflate zlib blocks, zero FFI).
+pub fn encode_png(img: ImageU8) -> Vec<u8> {
+    let row_bytes = 1 + img.width.to_u64() * 3
+    let raw = std.bytes.Bytes.with_capacity(row_bytes * img.height.to_u64())
+    let y: u32 = 0
+    while y < img.height {
+        raw.push_byte(0) // PNG filter type 0 (None)
+        let row_off = y.to_u64() * img.width.to_u64()
+        let x: u32 = 0
+        while x < img.width {
+            let p = img.pixels[row_off + x.to_u64()]
+            raw.push_byte(p.r)
+            raw.push_byte(p.g)
+            raw.push_byte(p.b)
+            x += 1
+        }
+        y += 1
+    }
+
+    // Wrap raw scanlines in zlib container using uncompressed (stored) deflate blocks.
+    let raw_view = raw.view_of()
+    let z = std.bytes.Bytes.with_capacity(raw_view.len() + 64)
+    z.push_byte(0x78) // CMF: deflate, 32K window
+    z.push_byte(0x01) // FLG: no dict, check bits valid (0x7801 % 31 == 0)
+    let pos: u64 = 0
+    let total = raw_view.len()
+    if total == 0 {
+        z.push_byte(1)
+        z.push_u16_le(0)
+        z.push_u16_le(0xFFFF)
+    } else {
+        while pos < total {
+            let remain = total - pos
+            let chunk_len = if remain > 65535 { 65535 } else { remain }
+            let is_final: u8 = if pos + chunk_len >= total { 1 } else { 0 }
+            z.push_byte(is_final)
+            let len16 = chunk_len.to_u16()
+            z.push_u16_le(len16)
+            z.push_u16_le(len16 ^ 0xFFFF)
+            z.push_bytes(raw_view[pos..pos + chunk_len])
+            pos += chunk_len
+        }
+    }
+    z.push_u32_be(adler32(raw_view))
+
+    let out = std.bytes.Bytes.with_capacity(z.len() + 128)
+    // PNG signature
+    out.push_byte(137)
+    out.push_byte(80)
+    out.push_byte(78)
+    out.push_byte(71)
+    out.push_byte(13)
+    out.push_byte(10)
+    out.push_byte(26)
+    out.push_byte(10)
+
+    // IHDR
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(img.width)
+    ihdr.push_u32_be(img.height)
+    ihdr.push_byte(8) // bit depth
+    ihdr.push_byte(2) // color type: Truecolour RGB
+    ihdr.push_byte(0) // compression
+    ihdr.push_byte(0) // filter
+    ihdr.push_byte(0) // interlace
+    push_png_chunk(mut out, "IHDR", ihdr.view_of())
+
+    // IDAT
+    push_png_chunk(mut out, "IDAT", z.view_of())
+
+    // IEND
+    let empty = std.bytes.Bytes.new()
+    push_png_chunk(mut out, "IEND", empty.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}

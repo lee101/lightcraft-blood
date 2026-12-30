@@ -1,0 +1,6 @@
+Package {
+    name: "lightcraft_blood"
+    version: "0.1.0"
+    entry: "lightcraft_blood.main"
+    caps: [.Fs, .Env, .Stdio]
+}

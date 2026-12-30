@@ -1,0 +1,247 @@
+namespace lightcraft_blood
+
+@derive(Copy, std.Eq, std.Json)
+pub enum SceneKind {
+    AlpineLake,
+    OceanSunset,
+    ColorChecker,
+    MistyForest,
+}
+
+pub fn SceneKind.name(k: SceneKind) -> str {
+    match k {
+        .AlpineLake => "alpine",
+        .OceanSunset => "sunset",
+        .ColorChecker => "checker",
+        .MistyForest => "forest",
+    }
+}
+
+pub fn SceneKind.parse(s: str) -> SceneKind {
+    if s == "sunset" || s == "ocean_sunset" { return .OceanSunset }
+    if s == "checker" || s == "color_checker" { return .ColorChecker }
+    if s == "forest" || s == "misty_forest" { return .MistyForest }
+    .AlpineLake
+}
+
+priv fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = std.f64.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn hash_f64(ix: i64, iy: i64, seed: u64) -> f64 {
+    let x = ix.to_f64() * 12.9898 + iy.to_f64() * 78.233 + seed.to_f64() * 37.719
+    let s = std.f64.sin(x) * 43758.5453123
+    s - std.f64.floor(s)
+}
+
+priv fn value_noise(x: f64, y: f64, seed: u64) -> f64 {
+    let fx = std.f64.floor(x)
+    let fy = std.f64.floor(y)
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let tx = x - fx
+    let ty = y - fy
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uy = ty * ty * (3.0 - 2.0 * ty)
+    let a = hash_f64(ix, iy, seed)
+    let b = hash_f64(ix + 1, iy, seed)
+    let c = hash_f64(ix, iy + 1, seed)
+    let d = hash_f64(ix + 1, iy + 1, seed)
+    let top = a + (b - a) * ux
+    let bot = c + (d - c) * ux
+    top + (bot - top) * uy
+}
+
+priv fn fbm3(x: f64, y: f64, seed: u64) -> f64 {
+    let v = 0.0
+    v += 0.55 * value_noise(x, y, seed)
+    v += 0.30 * value_noise(x * 2.03, y * 2.03, seed + 17)
+    v += 0.15 * value_noise(x * 4.07, y * 4.07, seed + 31)
+    v
+}
+
+priv fn render_alpine_pixel(u: f64, v: f64) -> Rgb {
+    // Horizon at v = 0.56 (0=top, 1=bottom)
+    let horizon = 0.56
+    let sun_dx = u - 0.72
+    let sun_dy = v - 0.22
+    let sun_dist = std.f64.sqrt(sun_dx * sun_dx + sun_dy * sun_dy)
+
+    // Mountain ridge profile
+    let ridge_far = horizon - 0.22 * std.f64.sin(u * 4.2 + 0.4) * std.f64.sin(u * 4.2 + 0.4) - 0.10 * fbm3(u * 5.0, 1.3, 11)
+    let ridge_near = horizon - 0.12 * std.f64.cos(u * 6.5 - 1.0) * std.f64.cos(u * 6.5 - 1.0) - 0.06 * fbm3(u * 9.0, 3.7, 23)
+
+    if v < horizon {
+        // Sky gradient with HDR sun glow
+        let sky_t = std.f64.clamp(v / horizon, 0.0, 1.0)
+        let sky_top = Rgb.new(0.06, 0.18, 0.58)
+        let sky_hor = Rgb.new(0.55, 0.74, 0.96)
+        let sky = Rgb.lerp(sky_top, sky_hor, sky_t)
+        let sun_glow = std.f64.exp(-sun_dist * 10.0) * 1.4 + std.f64.exp(-sun_dist * 38.0) * 2.2
+        let col = Rgb.add(sky, Rgb.new(1.0 * sun_glow, 0.92 * sun_glow, 0.74 * sun_glow))
+
+        // Far snowy peaks
+        if v >= ridge_far {
+            let snow = smoothstep(ridge_far + 0.09, ridge_far + 0.01, v)
+            let rock = Rgb.new(0.10, 0.13, 0.19)
+            let snow_col = Rgb.new(0.88, 0.94, 1.05)
+            col = Rgb.lerp(rock, snow_col, snow)
+        }
+        // Near forested ridge
+        if v >= ridge_near {
+            let tex = fbm3(u * 26.0, v * 26.0, 41)
+            let shade = 0.65 + 0.5 * tex
+            col = Rgb.new(0.03 * shade, 0.11 * shade, 0.07 * shade)
+        }
+        col
+    } else {
+        // Lake water with mirrored reflection & ripples
+        let water_t = (v - horizon) / (1.0 - horizon)
+        let ripple = (fbm3(u * 18.0, v * 65.0, 59) - 0.5) * 0.025
+        let refl_v = std.f64.clamp(horizon - (v - horizon) * 0.85 + ripple, 0.0, horizon - 0.001)
+        let refl = render_alpine_pixel(u, refl_v)
+        let lake_tint = Rgb.new(0.02, 0.12, 0.18)
+        let fresnel = 0.25 + 0.55 * (1.0 - water_t)
+        let water = Rgb.lerp(lake_tint, refl.scale(0.82), fresnel)
+        // Specular sun shimmer across water
+        let shimmer = std.f64.exp(-std.f64.abs(u - 0.72) * 14.0) * (0.4 + 0.6 * fbm3(u * 40.0, v * 80.0, 71)) * 0.45
+        Rgb.add(water, Rgb.new(1.0 * shimmer, 0.90 * shimmer, 0.70 * shimmer))
+    }
+}
+
+priv fn render_sunset_pixel(u: f64, v: f64) -> Rgb {
+    let horizon = 0.54
+    let sun_dx = u - 0.48
+    let sun_dy = v - 0.40
+    let sun_dist = std.f64.sqrt(sun_dx * sun_dx + sun_dy * sun_dy)
+    if v < horizon {
+        let t = std.f64.clamp(v / horizon, 0.0, 1.0)
+        let zenith = Rgb.new(0.05, 0.07, 0.24)
+        let mid = Rgb.new(0.52, 0.16, 0.26)
+        let hor = Rgb.new(1.15, 0.48, 0.12)
+        let sky = if t < 0.55 {
+            Rgb.lerp(zenith, mid, t / 0.55)
+        } else {
+            Rgb.lerp(mid, hor, (t - 0.55) / 0.45)
+        }
+        let cloud = fbm3(u * 6.0, v * 14.0, 101)
+        let cloud_mask = smoothstep(0.45, 0.72, cloud) * (1.0 - t * 0.4)
+        let cloud_col = Rgb.lerp(Rgb.new(0.18, 0.08, 0.14), Rgb.new(1.25, 0.52, 0.22), t)
+        let col = Rgb.lerp(sky, cloud_col, cloud_mask * 0.65)
+        // Bright HDR sun disc + halo
+        let halo = std.f64.exp(-sun_dist * 8.0) * 1.1 + std.f64.exp(-sun_dist * 34.0) * 2.8
+        Rgb.add(col, Rgb.new(1.0 * halo, 0.76 * halo, 0.38 * halo))
+    } else {
+        let wt = (v - horizon) / (1.0 - horizon)
+        let wave = fbm3(u * 14.0, v * 75.0, 131)
+        let base_sea = Rgb.lerp(Rgb.new(0.18, 0.09, 0.12), Rgb.new(0.02, 0.04, 0.09), wt)
+        let glint_width = 0.04 + wt * 0.14
+        let glint = std.f64.exp(-std.f64.abs(u - 0.48) / glint_width) * smoothstep(0.38, 0.68, wave) * (1.5 - wt * 0.7)
+        Rgb.add(base_sea, Rgb.new(1.1 * glint, 0.62 * glint, 0.22 * glint))
+    }
+}
+
+priv fn checker_patch_color(col: u32, row: u32) -> Rgb {
+    // 6x4 classic photographic calibration chart (linear RGB)
+    if row == 0 {
+        if col == 0 { return Rgb.new(0.17, 0.09, 0.06) } // dark skin
+        if col == 1 { return Rgb.new(0.56, 0.31, 0.22) } // light skin
+        if col == 2 { return Rgb.new(0.12, 0.21, 0.36) } // blue sky
+        if col == 3 { return Rgb.new(0.10, 0.16, 0.06) } // foliage
+        if col == 4 { return Rgb.new(0.24, 0.22, 0.46) } // blue flower
+        return Rgb.new(0.14, 0.52, 0.42)                 // bluish green
+    }
+    if row == 1 {
+        if col == 0 { return Rgb.new(0.72, 0.20, 0.03) } // orange
+        if col == 1 { return Rgb.new(0.07, 0.11, 0.42) } // purplish blue
+        if col == 2 { return Rgb.new(0.54, 0.09, 0.12) } // moderate red
+        if col == 3 { return Rgb.new(0.11, 0.04, 0.15) } // purple
+        if col == 4 { return Rgb.new(0.35, 0.52, 0.06) } // yellow green
+        return Rgb.new(0.78, 0.38, 0.04)                 // orange yellow
+    }
+    if row == 2 {
+        if col == 0 { return Rgb.new(0.03, 0.06, 0.34) } // blue
+        if col == 1 { return Rgb.new(0.07, 0.31, 0.08) } // green
+        if col == 2 { return Rgb.new(0.45, 0.03, 0.04) } // red
+        if col == 3 { return Rgb.new(0.84, 0.60, 0.02) } // yellow
+        if col == 4 { return Rgb.new(0.50, 0.09, 0.34) } // magenta
+        return Rgb.new(0.02, 0.25, 0.42)                 // cyan
+    }
+    // Row 3: 6-step neutral gray ramp
+    let grays: Vec<f64> = [0.90, 0.58, 0.34, 0.18, 0.08, 0.025]
+    let g = grays[col.to_u64()]
+    Rgb.new(g, g, g)
+}
+
+priv fn render_checker_pixel(u: f64, v: f64) -> Rgb {
+    // 6x4 patch grid inside border, with continuous gray ramp along bottom 12%
+    if v >= 0.88 {
+        let g = std.f64.pow(u, 2.2)
+        return Rgb.new(g, g, g)
+    }
+    let gx = u * 6.0
+    let gy = (v / 0.88) * 4.0
+    let col = std.f64.clamp(std.f64.floor(gx), 0.0, 5.0).to_u32()
+    let row = std.f64.clamp(std.f64.floor(gy), 0.0, 3.0).to_u32()
+    let fx = gx - col.to_f64()
+    let fy = gy - row.to_f64()
+    if fx < 0.07 || fx > 0.93 || fy < 0.09 || fy > 0.91 {
+        return Rgb.new(0.02, 0.02, 0.022)
+    }
+    checker_patch_color(col, row)
+}
+
+priv fn render_forest_pixel(u: f64, v: f64) -> Rgb {
+    // Layered misty evergreen forest with volumetric sunbeams
+    let sky = Rgb.lerp(Rgb.new(0.45, 0.58, 0.62), Rgb.new(0.88, 0.92, 0.84), v)
+    let beam = std.f64.exp(-std.f64.abs((u - 0.35) - (v - 0.1) * 0.45) * 9.0) * (1.0 - v * 0.5) * 0.42
+    let col = Rgb.add(sky, Rgb.new(1.0 * beam, 0.95 * beam, 0.78 * beam))
+
+    // 3 parallax tree silhouettes
+    let layer1_h = 0.42 + 0.06 * std.f64.sin(u * 28.0) + 0.04 * fbm3(u * 16.0, 1.0, 201)
+    let layer2_h = 0.58 + 0.08 * std.f64.cos(u * 38.0 + 1.2) + 0.05 * fbm3(u * 24.0, 2.0, 211)
+    let layer3_h = 0.74 + 0.07 * std.f64.sin(u * 50.0 + 2.5) + 0.04 * fbm3(u * 32.0, 3.0, 223)
+
+    if v >= layer1_h {
+        let mist = smoothstep(layer1_h, layer1_h + 0.25, v) * 0.35
+        col = Rgb.lerp(Rgb.new(0.07, 0.14, 0.12), Rgb.new(0.32, 0.42, 0.40), mist)
+    }
+    if v >= layer2_h {
+        let mist = smoothstep(layer2_h, layer2_h + 0.22, v) * 0.28
+        col = Rgb.lerp(Rgb.new(0.03, 0.09, 0.07), Rgb.new(0.18, 0.26, 0.24), mist)
+    }
+    if v >= layer3_h {
+        let n = fbm3(u * 40.0, v * 40.0, 233)
+        col = Rgb.new(0.015 + 0.02 * n, 0.045 + 0.04 * n, 0.03 + 0.02 * n)
+    }
+    col
+}
+
+/// Render a deterministic procedural HDR test scene at `width x height`.
+pub fn render_scene(kind: SceneKind, width: u32, height: u32) -> ImageF64 {
+    let img = ImageF64.new(width, height)
+    if width == 0 || height == 0 {
+        return move img
+    }
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    let y: u32 = 0
+    while y < height {
+        let v = (y.to_f64() + 0.5) / hf
+        let x: u32 = 0
+        while x < width {
+            let u = (x.to_f64() + 0.5) / wf
+            let c = match kind {
+                .AlpineLake => render_alpine_pixel(u, v),
+                .OceanSunset => render_sunset_pixel(u, v),
+                .ColorChecker => render_checker_pixel(u, v),
+                .MistyForest => render_forest_pixel(u, v),
+            }
+            img.set(x, y, c)
+            x += 1
+        }
+        y += 1
+    }
+    move img
+}

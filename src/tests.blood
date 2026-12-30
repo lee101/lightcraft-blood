@@ -1,0 +1,408 @@
+namespace lightcraft_blood
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+// --- Recipe & JSON Serialization ---
+
+test "recipe: JSON round-trip preserves all fields and tone curve" {
+    let orig = DevelopRecipe.golden_hour()
+    orig.crop = CropRect { x: 0.1, y: 0.05, w: 0.8, h: 0.85, straighten_deg: -2.25 }
+    let encoded = recipe_to_json(orig)
+    assert encoded.contains("\"Golden Hour\"")
+    let decoded = recipe_from_json(encoded) catch { _ => { assert false; return } }
+    assert decoded == orig
+    assert approx_eq(decoded.exposure, 0.25, 1e-9)
+    assert approx_eq(decoded.crop.straighten_deg, -2.25, 1e-9)
+    assert decoded.tone_curve.points.len() == 5
+}
+
+test "recipe: tone curve LUT endpoints and S-curve contrast" {
+    let lin = ToneCurve.linear().build_lut()
+    assert lin.len() == 256
+    assert approx_eq(lin[0], 0.0, 1e-9)
+    assert approx_eq(lin[128], 128.0 / 255.0, 1e-6)
+    assert approx_eq(lin[255], 1.0, 1e-9)
+
+    let sc = ToneCurve.s_curve(0.10).build_lut()
+    assert sc[64] < lin[64]
+    assert approx_eq(sc[128], lin[128], 0.01)
+    assert sc[192] > lin[192]
+}
+
+// --- Non-Destructive Develop Pipeline ---
+
+test "pipeline: exposure shifts brightness monotonically" {
+    let src = render_scene(.ColorChecker, 48, 32)
+    let dark_r = DevelopRecipe.neutral()
+    dark_r.exposure = -1.5
+    let bright_r = DevelopRecipe.neutral()
+    bright_r.exposure = 1.5
+
+    let base = develop_image(src, DevelopRecipe.neutral())
+    let dark = develop_image(src, dark_r)
+    let bright = develop_image(src, bright_r)
+
+    let (br, bg, bb) = base.mean_rgb()
+    let (dr, dg, db) = dark.mean_rgb()
+    let (hr, hg, hb) = bright.mean_rgb()
+    assert dr < br && dg < bg && db < bb
+    assert hr > br && hg > bg && hb > bb
+}
+
+test "pipeline: white balance temperature warms red and cools blue" {
+    let src = ImageF64.new(16, 16)
+    let i: u64 = 0
+    while i < src.pixels.len() {
+        src.pixels[i] = Rgb.new(0.25, 0.25, 0.25)
+        i += 1
+    }
+    let warm_r = DevelopRecipe.neutral()
+    warm_r.temperature = 60.0
+    let warm = develop_image(src, warm_r)
+    let (wr, _, wb) = warm.mean_rgb()
+    assert wr > wb + 20.0
+
+    let cool_r = DevelopRecipe.neutral()
+    cool_r.temperature = -60.0
+    let cool = develop_image(src, cool_r)
+    let (cr, _, cb) = cool.mean_rgb()
+    assert cb > cr + 20.0
+
+    let magenta_r = DevelopRecipe.neutral()
+    magenta_r.tint = 60.0
+    let mag = develop_image(src, magenta_r)
+    let (mr, mg, mb) = mag.mean_rgb()
+    assert mr > mg && mb > mg
+}
+
+test "pipeline: highlights recovery and shadows lift" {
+    let src = ImageF64.new(16, 8)
+    let y: u32 = 0
+    while y < 8 {
+        let x: u32 = 0
+        while x < 16 {
+            if x < 8 {
+                src.set(x, y, Rgb.new(0.03, 0.03, 0.03))
+            } else {
+                src.set(x, y, Rgb.new(0.85, 0.85, 0.85))
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let base = develop_image(src, DevelopRecipe.neutral())
+    let rec = DevelopRecipe.neutral()
+    rec.highlights = -80.0
+    rec.shadows = 80.0
+    let out = develop_image(src, rec)
+
+    // Left (shadow) got brighter; right (highlight) got darker
+    assert out.get(2, 4).r > base.get(2, 4).r + 10
+    assert out.get(12, 4).r < base.get(12, 4).r - 10
+}
+
+test "pipeline: saturation -100 produces grayscale and vibrance protects vivid colors" {
+    let src = ImageF64.new(2, 1)
+    src.set(0, 0, Rgb.new(0.32, 0.24, 0.22)) // muted warm
+    src.set(1, 0, Rgb.new(0.75, 0.05, 0.05)) // vivid red
+
+    let bw_r = DevelopRecipe.neutral()
+    bw_r.saturation = -100.0
+    let bw = develop_image(src, bw_r)
+    let p0 = bw.get(0, 0)
+    let p1 = bw.get(1, 0)
+    assert p0.r == p0.g && p0.g == p0.b
+    assert p1.r == p1.g && p1.g == p1.b
+
+    let vib_r = DevelopRecipe.neutral()
+    vib_r.vibrance = 80.0
+    let base = develop_image(src, DevelopRecipe.neutral())
+    let vib = develop_image(src, vib_r)
+    // Muted pixel chroma increases noticeably
+    let base_diff = base.get(0, 0).r.to_i64() - base.get(0, 0).b.to_i64()
+    let vib_diff = vib.get(0, 0).r.to_i64() - vib.get(0, 0).b.to_i64()
+    assert vib_diff > base_diff
+}
+
+test "pipeline: vignette darkens corners relative to center" {
+    let src = ImageF64.new(32, 32)
+    let i: u64 = 0
+    while i < src.pixels.len() {
+        src.pixels[i] = Rgb.new(0.35, 0.35, 0.35)
+        i += 1
+    }
+    let rec = DevelopRecipe.neutral()
+    rec.vignette = -80.0
+    let out = develop_image(src, rec)
+    let center = out.get(16, 16).r
+    let corner = out.get(0, 0).r
+    assert center > corner + 40
+}
+
+test "pipeline: sharpen boosts edge contrast" {
+    let src = ImageF64.new(16, 16)
+    let y: u32 = 0
+    while y < 16 {
+        let x: u32 = 0
+        while x < 16 {
+            if x < 8 {
+                src.set(x, y, Rgb.new(0.15, 0.15, 0.15))
+            } else {
+                src.set(x, y, Rgb.new(0.55, 0.55, 0.55))
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let base = develop_image(src, DevelopRecipe.neutral())
+    let sharp_r = DevelopRecipe.neutral()
+    sharp_r.sharpen = 90.0
+    let sharp = develop_image(src, sharp_r)
+
+    let base_jump = base.get(8, 8).r.to_i64() - base.get(7, 8).r.to_i64()
+    let sharp_jump = sharp.get(8, 8).r.to_i64() - sharp.get(7, 8).r.to_i64()
+    assert sharp_jump > base_jump + 10
+}
+
+test "pipeline: crop and straighten resize and preserve content" {
+    let src = render_scene(.AlpineLake, 80, 60)
+    let rec = DevelopRecipe.neutral()
+    rec.crop = CropRect { x: 0.25, y: 0.25, w: 0.5, h: 0.5, straighten_deg: 5.0 }
+    let out = develop_image(src, rec)
+    assert out.width == 40
+    assert out.height == 30
+}
+
+test "pipeline: before/after comparison modes and histogram" {
+    let src = render_scene(.OceanSunset, 48, 32)
+    let recipe = DevelopRecipe.dramatic_bw()
+
+    let sbs = render_before_after(src, recipe, .SideBySide)
+    assert sbs.width == 48 * 2 + 2
+    assert sbs.height == 32
+    // Divider pixel is bright neutral
+    assert sbs.get(48, 16).r == 240
+
+    let split = render_before_after(src, recipe, .SplitVertical)
+    assert split.width == 48
+    assert split.height == 32
+
+    let diff = render_before_after(src, recipe, .DifferenceAmp)
+    let (dr, dg, db) = diff.mean_rgb()
+    assert dr + dg + db > 5.0
+
+    let hist = compute_histogram(split)
+    assert hist.total_pixels == 48 * 32
+    assert hist.luma.len() == 256
+}
+
+// --- Undo / Redo History ---
+
+test "history: push, undo, redo, dirty state, and bounded cap" {
+    let h = EditHistory.with_limit(DevelopRecipe.neutral(), 2)
+    assert !h.can_undo()
+    assert !h.can_redo()
+    assert !h.is_dirty()
+
+    let r1 = DevelopRecipe.neutral()
+    r1.exposure = 0.5
+    h.push("Exposure +0.5", move r1)
+    assert h.can_undo()
+    assert h.is_dirty()
+    assert h.undo_label() == .Some("Exposure +0.5")
+
+    let r2 = DevelopRecipe.golden_hour()
+    h.push("Preset: Golden Hour", move r2)
+    assert h.undo_len() == 2
+
+    // Exceeds cap (2): oldest entry drops
+    let r3 = DevelopRecipe.dramatic_bw()
+    h.push("Preset: B&W", move r3)
+    assert h.undo_len() == 2
+
+    assert h.undo() == .Some("Preset: B&W")
+    assert h.current.name == "Golden Hour"
+    assert h.can_redo()
+    assert h.redo_label() == .Some("Preset: B&W")
+
+    assert h.redo() == .Some("Preset: B&W")
+    assert h.current.name == "Dramatic B&W"
+    h.mark_saved()
+    assert !h.is_dirty()
+}
+
+// --- Codecs & Scenes ---
+
+test "codecs: PNG and PPM headers and deterministic scenes" {
+    let s1 = render_scene(.AlpineLake, 32, 20)
+    let s2 = render_scene(.AlpineLake, 32, 20)
+    assert s1.pixels.len() == s2.pixels.len()
+    assert approx_eq(s1.get(15, 5).r, s2.get(15, 5).r, 1e-12)
+    // HDR headroom exists in sunlit sky
+    assert s1.get(23, 4).r > 1.0
+
+    let img = develop_image(s1, DevelopRecipe.neutral())
+    let ppm = encode_ppm(img)
+    assert ppm.len() > 32 * 20 * 3
+    assert ppm[0] == 80 && ppm[1] == 54 // "P6"
+
+    let png = encode_png(img)
+    assert png.len() > 64
+    // PNG magic signature
+    assert png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
+}
+
+// --- AI Provider Hooks & Explicit ConsentLedger ---
+
+priv layer MockAiOk: AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        if auth_value == "Bearer bad-key" {
+            return HttpResponse { status: 401, body: "{\"error\":\"invalid\"}" }
+        }
+        if body.contains("rate-limit") {
+            return HttpResponse { status: 429, body: "{\"error\":\"slow down\"}" }
+        }
+        HttpResponse {
+            status: 200,
+            body: "{\"id\":\"job-42\",\"url\":\"https://cdn.example/out.png\",\"echo_url\":\"$url\",\"hdr\":\"$auth_header\"}",
+        }
+    }
+}
+
+test "ai: ConsentLedger blocks unapproved cloud calls across all providers" {
+    let ledger = ConsentLedger.new()
+    let op = AiConnection.openpaths("conn-op")
+    let mg = AiConnection.manifoldgen("conn-mg")
+    let nw = AiConnection.netwrck("conn-nw")
+    let req = AiJobRequest {
+        action: .EnhanceDetail,
+        prompt: "subtle clarity",
+        width: 512,
+        height: 512,
+        source_image_ref: .None,
+    }
+
+    provide { MockAiOk } {
+        let r1 = try submit_ai_job(op, ledger, "sk-test", req)
+        assert r1.is_err()
+        let .Err(e1) = r1 else { assert false; return }
+        assert e1.kind == .ConsentRequired
+
+        let r2 = try submit_ai_job(mg, ledger, "sk-test", req)
+        assert r2.is_err()
+
+        let r3 = try submit_ai_job(nw, ledger, "sk-test", req)
+        assert r3.is_err()
+    }
+}
+
+test "ai: approved ConsentLedger dispatches OpenPaths, ManifoldGen, Netwrck and respects revoke" {
+    let ledger = ConsentLedger.new()
+    ledger.approve("conn-op")
+    ledger.approve("conn-mg")
+    ledger.approve("conn-nw")
+    assert ledger.approved_count() == 3
+
+    provide { MockAiOk } {
+        let op = AiConnection.openpaths("conn-op")
+        let req_op = AiJobRequest {
+            action: .GenerateBackground,
+            prompt: "alpine dusk",
+            width: 640,
+            height: 400,
+            source_image_ref: .None,
+        }
+        let res_op = submit_ai_job(op, ledger, "sk-live", req_op) catch { _ => { assert false; return } }
+        assert res_op.provider == .OpenPaths
+        assert res_op.endpoint_used == "https://openpaths.io/v1/images/generations"
+        assert res_op.output_url == "https://cdn.example/out.png"
+
+        let mg = AiConnection.manifoldgen("conn-mg")
+        let req_mg = AiJobRequest {
+            action: .Upscale2x,
+            prompt: "2x sharpen",
+            width: 1024,
+            height: 768,
+            source_image_ref: .Some("mem://frame0"),
+        }
+        let res_mg = submit_ai_job(mg, ledger, "sk-live", req_mg) catch { _ => { assert false; return } }
+        assert res_mg.provider == .ManifoldGen
+        assert res_mg.endpoint_used == "https://manifoldgen.com/api/service"
+
+        let nw = AiConnection.netwrck("conn-nw")
+        let res_nw = submit_ai_job(nw, ledger, "sk-live", req_op) catch { _ => { assert false; return } }
+        assert res_nw.provider == .Netwrck
+        assert res_nw.endpoint_used == "https://netwrck.com/api/ra1"
+
+        // Unauthorized & RateLimited error mapping
+        let unauth = try submit_ai_job(op, ledger, "bad-key", req_op)
+        let .Err(eu) = unauth else { assert false; return }
+        assert eu.kind == .Unauthorized
+
+        let rl_req = AiJobRequest {
+            action: .EnhanceDetail,
+            prompt: "rate-limit me",
+            width: 256,
+            height: 256,
+            source_image_ref: .None,
+        }
+        let rl = try submit_ai_job(op, ledger, "sk-live", rl_req)
+        let .Err(er) = rl else { assert false; return }
+        assert er.kind == .RateLimited
+
+        // Revoking consent immediately blocks subsequent calls
+        ledger.revoke("conn-op")
+        assert !ledger.is_approved("conn-op")
+        let blocked = try submit_ai_job(op, ledger, "sk-live", req_op)
+        assert blocked.is_err()
+    }
+}
+
+test "ai: local suggest_auto_develop analyzes HDR scene without network" {
+    let sunset = render_scene(.OceanSunset, 48, 32)
+    let rec = suggest_auto_develop(sunset)
+    assert rec.name == "Auto Develop (Local)"
+    assert rec.highlights < 0.0
+    assert rec.vibrance > 0.0
+}
+
+priv layer MockAiEscaped: AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        let _ = auth_header
+        let _ = auth_value
+        // Verify outgoing request body is valid JSON that decodes back to OpenPathsRequest
+        let parsed = std.json.decode<OpenPathsRequest>(body) catch {
+            std.json.Bad { .. } => {
+                return HttpResponse { status: 400, body: "{\"error\":\"bad json\"}" }
+            },
+        }
+        assert parsed.prompt == "golden \"dusk\"\\line1\n\t\r"
+        assert url == "https://openpaths.io/v1/images/generations"
+        HttpResponse {
+            status: 200,
+            body: "{\n  \"meta\": { \"id\": \"nested-wrong\" },\n  \"id\" : \"job-\\\"99\\\"\",\n  \"url\": \"https:\\/\\/cdn.example\\/a\\\\b.png\"\n}",
+        }
+    }
+}
+
+test "ai: JSON escaping, trailing slash trim, and escaped/nested response parsing" {
+    let ledger = ConsentLedger.new()
+    ledger.approve("conn-op-esc")
+    let op = AiConnection.openpaths("conn-op-esc")
+    op.endpoint = "https://openpaths.io/"
+    let req = AiJobRequest {
+        action: .EnhanceDetail,
+        prompt: "golden \"dusk\"\\line1\n\t\r",
+        width: 320,
+        height: 200,
+        source_image_ref: .None,
+    }
+    provide { MockAiEscaped } {
+        let res = submit_ai_job(op, ledger, "sk-live", req) catch { _ => { assert false; return } }
+        assert res.endpoint_used == "https://openpaths.io/v1/images/generations"
+        assert res.job_id == "job-\"99\""
+        assert res.output_url == "https://cdn.example/a\\b.png"
+    }
+}

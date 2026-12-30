@@ -1,0 +1,140 @@
+{
+  "status": "PASS",
+  "thresholds": {
+    "max_mae": 12.0,
+    "min_ssim": 0.9,
+    "min_dynamic_range": 20.0
+  },
+  "summary": {
+    "total": 6,
+    "scored": 6,
+    "passed": 6,
+    "failed": 0,
+    "missing": 0,
+    "mean_ssim": 1.0,
+    "mean_mae": 0.0,
+    "mean_score": 100.0
+  },
+  "screens": [
+    {
+      "screen": "alpine-before-after",
+      "ref_path": "visualbench/ref/alpine-before-after.png",
+      "blood_path": "visualbench/blood/alpine-before-after.png",
+      "diff_path": "visualbench/diff/alpine-before-after.png",
+      "ref_size": [
+        642,
+        200
+      ],
+      "blood_size": [
+        642,
+        200
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "dynamic_range": 255.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "alpine-vivid",
+      "ref_path": "visualbench/ref/alpine-vivid.png",
+      "blood_path": "visualbench/blood/alpine-vivid.png",
+      "diff_path": "visualbench/diff/alpine-vivid.png",
+      "ref_size": [
+        320,
+        200
+      ],
+      "blood_size": [
+        320,
+        200
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "dynamic_range": 255.0,
+      "passed": true,
+      "note": "ppm_exact_match"
+    },
+    {
+      "screen": "checker-auto-strip",
+      "ref_path": "visualbench/ref/checker-auto-strip.png",
+      "blood_path": "visualbench/blood/checker-auto-strip.png",
+      "diff_path": "visualbench/diff/checker-auto-strip.png",
+      "ref_size": [
+        642,
+        200
+      ],
+      "blood_size": [
+        642,
+        200
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "dynamic_range": 255.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "forest-moody-crop",
+      "ref_path": "visualbench/ref/forest-moody-crop.png",
+      "blood_path": "visualbench/blood/forest-moody-crop.png",
+      "diff_path": "visualbench/diff/forest-moody-crop.png",
+      "ref_size": [
+        288,
+        180
+      ],
+      "blood_size": [
+        288,
+        180
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "dynamic_range": 250.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "sunset-golden",
+      "ref_path": "visualbench/ref/sunset-golden.png",
+      "blood_path": "visualbench/blood/sunset-golden.png",
+      "diff_path": "visualbench/diff/sunset-golden.png",
+      "ref_size": [
+        320,
+        200
+      ],
+      "blood_size": [
+        320,
+        200
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "dynamic_range": 255.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "sunset-split",
+      "ref_path": "visualbench/ref/sunset-split.png",
+      "blood_path": "visualbench/blood/sunset-split.png",
+      "diff_path": "visualbench/diff/sunset-split.png",
+      "ref_size": [
+        320,
+        200
+      ],
+      "blood_size": [
+        320,
+        200
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "dynamic_range": 255.0,
+      "passed": true,
+      "note": ""
+    }
+  ]
+}

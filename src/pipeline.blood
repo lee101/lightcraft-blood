@@ -1,0 +1,400 @@
+namespace lightcraft_blood
+
+pub const PI: f64 = 3.14159265358979323846
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ComparisonMode {
+    SideBySide,
+    SplitVertical,
+    DifferenceAmp,
+}
+
+/// 256-bin per-channel & luminance histogram for UI inspection and auto-develop.
+pub struct Histogram {
+    pub r: Vec<u32>,
+    pub g: Vec<u32>,
+    pub b: Vec<u32>,
+    pub luma: Vec<u32>,
+    pub total_pixels: u64,
+}
+
+pub fn compute_histogram(img: ImageU8) -> Histogram {
+    let r = Vec.filled<u32>(256, 0)
+    let g = Vec.filled<u32>(256, 0)
+    let b = Vec.filled<u32>(256, 0)
+    let luma = Vec.filled<u32>(256, 0)
+    let n = img.pixels.len()
+    let i: u64 = 0
+    while i < n {
+        let p = img.pixels[i]
+        r[p.r.to_u64()] += 1
+        g[p.g.to_u64()] += 1
+        b[p.b.to_u64()] += 1
+        let y = std.f64.round(0.2126 * p.r.to_f64() + 0.7152 * p.g.to_f64() + 0.0722 * p.b.to_f64())
+        let yi = std.f64.clamp(y, 0.0, 255.0).to_u64()
+        luma[yi] += 1
+        i += 1
+    }
+    Histogram {
+        r: move r,
+        g: move g,
+        b: move b,
+        luma: move luma,
+        total_pixels: n,
+    }
+}
+
+/// Stage 1: Crop & straighten using bilinear resampling around image center.
+pub fn apply_crop_straighten(src: ImageF64, crop: CropRect) -> ImageF64 {
+    if src.width == 0 || src.height == 0 {
+        return ImageF64.new(0, 0)
+    }
+    let cx = std.f64.clamp(crop.x, 0.0, 0.99)
+    let cy = std.f64.clamp(crop.y, 0.0, 0.99)
+    let cw = std.f64.clamp(crop.w, 0.01, 1.0 - cx)
+    let ch = std.f64.clamp(crop.h, 0.01, 1.0 - cy)
+    let out_w = std.f64.max(1.0, std.f64.round(src.width.to_f64() * cw)).to_u32()
+    let out_h = std.f64.max(1.0, std.f64.round(src.height.to_f64() * ch)).to_u32()
+
+    if crop.is_identity() {
+        let copy = ImageF64.new(src.width, src.height)
+        let i: u64 = 0
+        while i < src.pixels.len() {
+            copy.pixels[i] = src.pixels[i]
+            i += 1
+        }
+        return move copy
+    }
+
+    let out = ImageF64.new(out_w, out_h)
+    let rad = crop.straighten_deg * PI / 180.0
+    let cos_a = std.f64.cos(-rad)
+    let sin_a = std.f64.sin(-rad)
+    let src_cx = (src.width.to_f64() - 1.0) * 0.5
+    let src_cy = (src.height.to_f64() - 1.0) * 0.5
+    let ox_start = cx * src.width.to_f64()
+    let oy_start = cy * src.height.to_f64()
+    let ow_f = out_w.to_f64()
+    let oh_f = out_h.to_f64()
+    let sw_f = cw * src.width.to_f64()
+    let sh_f = ch * src.height.to_f64()
+
+    let y: u32 = 0
+    while y < out_h {
+        let py = oy_start + ((y.to_f64() + 0.5) / oh_f) * sh_f - 0.5
+        let x: u32 = 0
+        while x < out_w {
+            let px = ox_start + ((x.to_f64() + 0.5) / ow_f) * sw_f - 0.5
+            let dx = px - src_cx
+            let dy = py - src_cy
+            let rx = src_cx + dx * cos_a - dy * sin_a
+            let ry = src_cy + dx * sin_a + dy * cos_a
+            out.set(x, y, src.sample_bilinear(rx, ry))
+            x += 1
+        }
+        y += 1
+    }
+    move out
+}
+
+priv fn lut_lookup(lut: [f64], v: f64) -> f64 {
+    let clamped = std.f64.clamp(v, 0.0, 1.0)
+    let pos = clamped * 255.0
+    let i0 = std.f64.floor(pos).to_u64()
+    let i1 = if i0 + 1 < 256 { i0 + 1 } else { 255 }
+    let frac = pos - i0.to_f64()
+    lut[i0] + (lut[i1] - lut[i0]) * frac
+}
+
+/// Soft shoulder rolloff for HDR values > 0.85 so bright suns/snow preserve color & detail.
+priv fn soft_shoulder(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    if x <= 0.85 {
+        return x
+    }
+    let excess = x - 0.85
+    0.85 + 0.15 * (excess / (excess + 0.15))
+}
+
+/// Per-pixel tonal & color development (white balance, exposure, highlights/shadows,
+/// contrast, tone curve LUT, vibrance, saturation, vignette).
+priv fn develop_pixel(
+    c: Rgb,
+    wb_r: f64,
+    wb_g: f64,
+    wb_b: f64,
+    exp_mul: f64,
+    hi_amt: f64,
+    sh_amt: f64,
+    con_k: f64,
+    vib_amt: f64,
+    sat_amt: f64,
+    vig_factor: f64,
+    lut: [f64],
+) -> Rgb {
+    // 1. White balance + Exposure in scene-referred linear light
+    let r = std.f64.max(0.0, c.r * wb_r * exp_mul)
+    let g = std.f64.max(0.0, c.g * wb_g * exp_mul)
+    let b = std.f64.max(0.0, c.b * wb_b * exp_mul)
+
+    // 2. Highlights & Shadows (luminance-weighted exposure shift preserving chroma ratios)
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    if y > 1e-6 && (std.f64.abs(hi_amt) > 1e-6 || std.f64.abs(sh_amt) > 1e-6) {
+        let log_y = y / (y + 0.25) // perceptual 0..1 proxy
+        let hi_w = log_y * log_y
+        let sh_w = (1.0 - log_y) * (1.0 - log_y)
+        let stop_shift = hi_amt * hi_w * 1.15 + sh_amt * sh_w * 1.35
+        let gain = std.f64.pow(2.0, stop_shift)
+        r *= gain
+        g *= gain
+        b *= gain
+    }
+
+    // 3. Soft HDR highlight shoulder into display domain [0, 1]
+    r = soft_shoulder(r)
+    g = soft_shoulder(g)
+    b = soft_shoulder(b)
+
+    // 4. Contrast in perceptual space around middle gray (0.5 sRGB ~ 0.214 linear)
+    if std.f64.abs(con_k) > 1e-6 {
+        let sr = linear_to_srgb(r)
+        let sg = linear_to_srgb(g)
+        let sb = linear_to_srgb(b)
+        let slope = 1.0 + con_k * 0.65
+        sr = std.f64.clamp((sr - 0.5) * slope + 0.5, 0.0, 1.0)
+        sg = std.f64.clamp((sg - 0.5) * slope + 0.5, 0.0, 1.0)
+        sb = std.f64.clamp((sb - 0.5) * slope + 0.5, 0.0, 1.0)
+        r = srgb_to_linear(sr)
+        g = srgb_to_linear(sg)
+        b = srgb_to_linear(sb)
+    }
+
+    // 5. Tone curve LUT (applied in perceptual sRGB domain, then back to linear)
+    let lr = srgb_to_linear(lut_lookup(lut, linear_to_srgb(r)))
+    let lg = srgb_to_linear(lut_lookup(lut, linear_to_srgb(g)))
+    let lb = srgb_to_linear(lut_lookup(lut, linear_to_srgb(b)))
+    r = lr
+    g = lg
+    b = lb
+
+    // 6. Vibrance (saturation-adaptive chroma boost) + Saturation
+    if std.f64.abs(vib_amt) > 1e-6 || std.f64.abs(sat_amt) > 1e-6 {
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let max_c = std.f64.max(r, std.f64.max(g, b))
+        let min_c = std.f64.min(r, std.f64.min(g, b))
+        let cur_sat = if max_c > 1e-6 { (max_c - min_c) / max_c } else { 0.0 }
+        // Vibrance boosts muted colors more than already-vivid colors.
+        let vib_scale = 1.0 + vib_amt * (1.0 - cur_sat) * 0.85
+        let sat_scale = std.f64.max(0.0, 1.0 + sat_amt)
+        let chroma_mul = std.f64.max(0.0, vib_scale * sat_scale)
+        r = std.f64.clamp(luma + (r - luma) * chroma_mul, 0.0, 1.0)
+        g = std.f64.clamp(luma + (g - luma) * chroma_mul, 0.0, 1.0)
+        b = std.f64.clamp(luma + (b - luma) * chroma_mul, 0.0, 1.0)
+    }
+
+    // 7. Vignette multiplier
+    r = std.f64.clamp(r * vig_factor, 0.0, 1.0)
+    g = std.f64.clamp(g * vig_factor, 0.0, 1.0)
+    b = std.f64.clamp(b * vig_factor, 0.0, 1.0)
+
+    Rgb { r, g, b }
+}
+
+/// Stage 9: 3x3 unsharp mask sharpening in linear RGB space.
+priv fn apply_sharpen(src: ImageF64, amount_slider: f64) -> ImageF64 {
+    let amount = std.f64.clamp(amount_slider, 0.0, 100.0) / 100.0 * 1.4
+    if amount <= 1e-6 || src.width < 3 || src.height < 3 {
+        let copy = ImageF64.new(src.width, src.height)
+        let i: u64 = 0
+        while i < src.pixels.len() {
+            copy.pixels[i] = src.pixels[i]
+            i += 1
+        }
+        return move copy
+    }
+
+    let out = ImageF64.new(src.width, src.height)
+    let y: u32 = 0
+    while y < src.height {
+        let x: u32 = 0
+        while x < src.width {
+            let c = src.get(x, y)
+            let xm = if x > 0 { x - 1 } else { 0 }
+            let xp = if x + 1 < src.width { x + 1 } else { src.width - 1 }
+            let ym = if y > 0 { y - 1 } else { 0 }
+            let yp = if y + 1 < src.height { y + 1 } else { src.height - 1 }
+
+            let n = src.get(x, ym)
+            let s = src.get(x, yp)
+            let w = src.get(xm, y)
+            let e = src.get(xp, y)
+            let blur_r = (c.r * 4.0 + n.r + s.r + w.r + e.r) / 8.0
+            let blur_g = (c.g * 4.0 + n.g + s.g + w.g + e.g) / 8.0
+            let blur_b = (c.b * 4.0 + n.b + s.b + w.b + e.b) / 8.0
+
+            let sr = std.f64.clamp(c.r + (c.r - blur_r) * amount, 0.0, 1.0)
+            let sg = std.f64.clamp(c.g + (c.g - blur_g) * amount, 0.0, 1.0)
+            let sb = std.f64.clamp(c.b + (c.b - blur_b) * amount, 0.0, 1.0)
+            out.set(x, y, Rgb.new(sr, sg, sb))
+            x += 1
+        }
+        y += 1
+    }
+    move out
+}
+
+/// Run the full non-destructive LightCraft develop pipeline on `source` using `recipe`.
+pub fn develop_image(source: ImageF64, recipe: DevelopRecipe) -> ImageU8 {
+    let cropped = apply_crop_straighten(source, recipe.crop)
+    let w = cropped.width
+    let h = cropped.height
+    if w == 0 || h == 0 {
+        return ImageU8.new(0, 0)
+    }
+
+    // Precompute per-frame parameters
+    let temp = std.f64.clamp(recipe.temperature, -100.0, 100.0) / 100.0
+    let tint = std.f64.clamp(recipe.tint, -100.0, 100.0) / 100.0
+    let wb_r = std.f64.pow(2.0, temp * 0.45 + tint * 0.15)
+    let wb_g = std.f64.pow(2.0, -tint * 0.25)
+    let wb_b = std.f64.pow(2.0, -temp * 0.45 + tint * 0.15)
+
+    let exp_mul = std.f64.pow(2.0, std.f64.clamp(recipe.exposure, -5.0, 5.0))
+    let hi_amt = std.f64.clamp(recipe.highlights, -100.0, 100.0) / 100.0
+    let sh_amt = std.f64.clamp(recipe.shadows, -100.0, 100.0) / 100.0
+    let con_k = std.f64.clamp(recipe.contrast, -100.0, 100.0) / 100.0
+    let vib_amt = std.f64.clamp(recipe.vibrance, -100.0, 100.0) / 100.0
+    let sat_amt = std.f64.clamp(recipe.saturation, -100.0, 100.0) / 100.0
+    let vig_amt = std.f64.clamp(recipe.vignette, -100.0, 100.0) / 100.0
+    let lut = recipe.tone_curve.build_lut()
+    let lut_view = lut.view_of()
+
+    let lin = ImageF64.new(w, h)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let y: u32 = 0
+    while y < h {
+        let ny = ((y.to_f64() + 0.5) / hf) * 2.0 - 1.0
+        let x: u32 = 0
+        while x < w {
+            let nx = ((x.to_f64() + 0.5) / wf) * 2.0 - 1.0
+            let r2 = std.f64.min(2.0, nx * nx + ny * ny)
+            let vig_factor = if vig_amt < 0.0 {
+                std.f64.max(0.08, 1.0 + vig_amt * 0.45 * r2)
+            } else if vig_amt > 0.0 {
+                1.0 + vig_amt * 0.35 * r2
+            } else {
+                1.0
+            }
+            let p = develop_pixel(
+                cropped.get(x, y),
+                wb_r,
+                wb_g,
+                wb_b,
+                exp_mul,
+                hi_amt,
+                sh_amt,
+                con_k,
+                vib_amt,
+                sat_amt,
+                vig_factor,
+                lut_view,
+            )
+            lin.set(x, y, p)
+            x += 1
+        }
+        y += 1
+    }
+
+    let final_lin = if recipe.sharpen > 0.01 {
+        apply_sharpen(lin, recipe.sharpen)
+    } else {
+        move lin
+    }
+
+    let out = ImageU8.new(w, h)
+    let i: u64 = 0
+    let n = final_lin.pixels.len()
+    while i < n {
+        out.pixels[i] = rgb_linear_to_srgb8(final_lin.pixels[i])
+        i += 1
+    }
+    move out
+}
+
+/// Render a Before/After comparison strip between neutral development and `recipe`.
+pub fn render_before_after(source: ImageF64, recipe: DevelopRecipe, mode: ComparisonMode) -> ImageU8 {
+    let neutral = DevelopRecipe.neutral()
+    neutral.crop = recipe.crop
+    let before = develop_image(source, neutral)
+    let after = develop_image(source, recipe)
+    let w = before.width
+    let h = before.height
+    if w == 0 || h == 0 {
+        return ImageU8.new(0, 0)
+    }
+
+    match mode {
+        .SideBySide => {
+            let divider: u32 = 2
+            let out = ImageU8.new(w * 2 + divider, h)
+            let y: u32 = 0
+            while y < h {
+                let x: u32 = 0
+                while x < w {
+                    out.set(x, y, before.get(x, y))
+                    out.set(w + divider + x, y, after.get(x, y))
+                    x += 1
+                }
+                let d: u32 = 0
+                while d < divider {
+                    out.set(w + d, y, Rgb8.new(240, 240, 240))
+                    d += 1
+                }
+                y += 1
+            }
+            move out
+        },
+        .SplitVertical => {
+            let out = ImageU8.new(w, h)
+            let split_x = w / 2
+            let y: u32 = 0
+            while y < h {
+                let x: u32 = 0
+                while x < w {
+                    if x == split_x || x + 1 == split_x {
+                        out.set(x, y, Rgb8.new(245, 245, 245))
+                    } else if x < split_x {
+                        out.set(x, y, before.get(x, y))
+                    } else {
+                        out.set(x, y, after.get(x, y))
+                    }
+                    x += 1
+                }
+                y += 1
+            }
+            move out
+        },
+        .DifferenceAmp => {
+            let out = ImageU8.new(w, h)
+            let i: u64 = 0
+            let n = before.pixels.len()
+            while i < n {
+                let a = before.pixels[i]
+                let b = after.pixels[i]
+                let dr = std.f64.abs(a.r.to_f64() - b.r.to_f64()) * 3.0
+                let dg = std.f64.abs(a.g.to_f64() - b.g.to_f64()) * 3.0
+                let db = std.f64.abs(a.b.to_f64() - b.b.to_f64()) * 3.0
+                out.pixels[i] = Rgb8.new(
+                    std.f64.clamp(dr, 0.0, 255.0).to_u8(),
+                    std.f64.clamp(dg, 0.0, 255.0).to_u8(),
+                    std.f64.clamp(db, 0.0, 255.0).to_u8(),
+                )
+                i += 1
+            }
+            move out
+        },
+    }
+}

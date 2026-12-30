@@ -1,0 +1,291 @@
+namespace lightcraft_blood
+
+pub const RECIPE_SCHEMA_VERSION: u32 = 1
+pub const RECIPE_PROCESS_VERSION: u32 = 14
+
+/// One control knot on the tone curve, normalized in [0.0, 1.0].
+@derive(Copy, std.Eq, std.Json)
+pub struct TonePoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn TonePoint.new(x: f64, y: f64) -> TonePoint {
+    TonePoint {
+        x: std.f64.clamp(x, 0.0, 1.0),
+        y: std.f64.clamp(y, 0.0, 1.0),
+    }
+}
+
+/// Parametric / point tone curve evaluated into a 256-entry LUT.
+@derive(std.Eq, std.Json)
+pub struct ToneCurve {
+    pub points: Vec<TonePoint>,
+}
+
+pub fn ToneCurve.linear() -> ToneCurve {
+    let pts = Vec.new<TonePoint>()
+    pts.push(TonePoint.new(0.0, 0.0))
+    pts.push(TonePoint.new(1.0, 1.0))
+    ToneCurve { points: move pts }
+}
+
+pub fn ToneCurve.s_curve(strength: f64) -> ToneCurve {
+    let s = std.f64.clamp(strength, -0.25, 0.25)
+    let pts = Vec.new<TonePoint>()
+    pts.push(TonePoint.new(0.0, 0.0))
+    pts.push(TonePoint.new(0.25, std.f64.clamp(0.25 - s, 0.0, 1.0)))
+    pts.push(TonePoint.new(0.50, 0.50))
+    pts.push(TonePoint.new(0.75, std.f64.clamp(0.75 + s, 0.0, 1.0)))
+    pts.push(TonePoint.new(1.0, 1.0))
+    ToneCurve { points: move pts }
+}
+
+pub fn ToneCurve.clone_curve(c: ToneCurve) -> ToneCurve {
+    let pts = Vec.with_capacity<TonePoint>(c.points.len())
+    let i: u64 = 0
+    while i < c.points.len() {
+        pts.push(c.points[i])
+        i += 1
+    }
+    ToneCurve { points: move pts }
+}
+
+/// Evaluate tone curve at x in [0, 1] using smooth Catmull-Rom / monotone cubic clamping.
+pub fn ToneCurve.eval(c: ToneCurve, x: f64) -> f64 {
+    let cx = std.f64.clamp(x, 0.0, 1.0)
+    let n = c.points.len()
+    if n == 0 {
+        return cx
+    }
+    if n == 1 {
+        return std.f64.clamp(c.points[0].y, 0.0, 1.0)
+    }
+    if cx <= c.points[0].x {
+        return std.f64.clamp(c.points[0].y, 0.0, 1.0)
+    }
+    if cx >= c.points[n - 1].x {
+        return std.f64.clamp(c.points[n - 1].y, 0.0, 1.0)
+    }
+    // Find segment [i, i + 1] containing cx.
+    let i: u64 = 0
+    while i + 1 < n {
+        let p0 = c.points[i]
+        let p1 = c.points[i + 1]
+        if cx >= p0.x && cx <= p1.x {
+            let dx = p1.x - p0.x
+            if dx <= 1e-9 {
+                return std.f64.clamp(p1.y, 0.0, 1.0)
+            }
+            let t = (cx - p0.x) / dx
+            // Smoothstep-blended Hermite for gentle, overshoot-free photographic curves.
+            let t2 = t * t
+            let t3 = t2 * t
+            let m0 = if i == 0 {
+                (p1.y - p0.y) / dx
+            } else {
+                let pm = c.points[i - 1]
+                let d0 = p1.x - pm.x
+                if d0 > 1e-9 { (p1.y - pm.y) / d0 } else { (p1.y - p0.y) / dx }
+            }
+            let m1 = if i + 2 >= n {
+                (p1.y - p0.y) / dx
+            } else {
+                let pn = c.points[i + 2]
+                let d1 = pn.x - p0.x
+                if d1 > 1e-9 { (pn.y - p0.y) / d1 } else { (p1.y - p0.y) / dx }
+            }
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+            let h10 = t3 - 2.0 * t2 + t
+            let h01 = -2.0 * t3 + 3.0 * t2
+            let h11 = t3 - t2
+            let y = h00 * p0.y + h10 * dx * m0 + h01 * p1.y + h11 * dx * m1
+            return std.f64.clamp(y, 0.0, 1.0)
+        }
+        i += 1
+    }
+    cx
+}
+
+/// Build a 256-entry lookup table from the tone curve.
+pub fn ToneCurve.build_lut(c: ToneCurve) -> Vec<f64> {
+    let lut = Vec.with_capacity<f64>(256)
+    let i: u64 = 0
+    while i < 256 {
+        let x = i.to_f64() / 255.0
+        lut.push(c.eval(x))
+        i += 1
+    }
+    move lut
+}
+
+/// Normalized crop rectangle + straighten rotation angle in degrees.
+@derive(Copy, std.Eq, std.Json)
+pub struct CropRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub straighten_deg: f64,
+}
+
+pub fn CropRect.full() -> CropRect {
+    CropRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, straighten_deg: 0.0 }
+}
+
+pub fn CropRect.is_identity(c: CropRect) -> bool {
+    std.f64.abs(c.x) < 1e-6
+        && std.f64.abs(c.y) < 1e-6
+        && std.f64.abs(c.w - 1.0) < 1e-6
+        && std.f64.abs(c.h - 1.0) < 1e-6
+        && std.f64.abs(c.straighten_deg) < 1e-6
+}
+
+/// Non-destructive LightCraft develop recipe (JSON serializable).
+@derive(std.Eq, std.Json)
+pub struct DevelopRecipe {
+    pub schema_version: u32,
+    pub process_version: u32,
+    pub name: str,
+    pub exposure: f64,
+    pub contrast: f64,
+    pub highlights: f64,
+    pub shadows: f64,
+    pub temperature: f64,
+    pub tint: f64,
+    pub vibrance: f64,
+    pub saturation: f64,
+    pub tone_curve: ToneCurve,
+    pub vignette: f64,
+    pub sharpen: f64,
+    pub crop: CropRect,
+}
+
+pub fn DevelopRecipe.neutral() -> DevelopRecipe {
+    DevelopRecipe {
+        schema_version: RECIPE_SCHEMA_VERSION,
+        process_version: RECIPE_PROCESS_VERSION,
+        name: "Neutral",
+        exposure: 0.0,
+        contrast: 0.0,
+        highlights: 0.0,
+        shadows: 0.0,
+        temperature: 0.0,
+        tint: 0.0,
+        vibrance: 0.0,
+        saturation: 0.0,
+        tone_curve: ToneCurve.linear(),
+        vignette: 0.0,
+        sharpen: 0.0,
+        crop: CropRect.full(),
+    }
+}
+
+pub fn DevelopRecipe.clone_recipe(r: DevelopRecipe) -> DevelopRecipe {
+    DevelopRecipe {
+        schema_version: r.schema_version,
+        process_version: r.process_version,
+        name: r.name.clone(),
+        exposure: r.exposure,
+        contrast: r.contrast,
+        highlights: r.highlights,
+        shadows: r.shadows,
+        temperature: r.temperature,
+        tint: r.tint,
+        vibrance: r.vibrance,
+        saturation: r.saturation,
+        tone_curve: r.tone_curve.clone_curve(),
+        vignette: r.vignette,
+        sharpen: r.sharpen,
+        crop: r.crop,
+    }
+}
+
+pub fn DevelopRecipe.golden_hour() -> DevelopRecipe {
+    let r = DevelopRecipe.neutral()
+    r.name = "Golden Hour"
+    r.exposure = 0.25
+    r.contrast = 18.0
+    r.highlights = -35.0
+    r.shadows = 28.0
+    r.temperature = 28.0
+    r.tint = 6.0
+    r.vibrance = 24.0
+    r.saturation = 8.0
+    r.tone_curve = ToneCurve.s_curve(0.06)
+    r.vignette = -22.0
+    r.sharpen = 22.0
+    move r
+}
+
+pub fn DevelopRecipe.vivid_landscape() -> DevelopRecipe {
+    let r = DevelopRecipe.neutral()
+    r.name = "Vivid Landscape"
+    r.exposure = 0.15
+    r.contrast = 24.0
+    r.highlights = -45.0
+    r.shadows = 35.0
+    r.temperature = 6.0
+    r.tint = -4.0
+    r.vibrance = 38.0
+    r.saturation = 14.0
+    r.tone_curve = ToneCurve.s_curve(0.08)
+    r.vignette = -14.0
+    r.sharpen = 35.0
+    move r
+}
+
+pub fn DevelopRecipe.moody_cinema() -> DevelopRecipe {
+    let r = DevelopRecipe.neutral()
+    r.name = "Moody Cinema"
+    r.exposure = -0.25
+    r.contrast = 30.0
+    r.highlights = -30.0
+    r.shadows = -12.0
+    r.temperature = -14.0
+    r.tint = 10.0
+    r.vibrance = -10.0
+    r.saturation = -18.0
+    r.tone_curve = ToneCurve.s_curve(0.10)
+    r.vignette = -38.0
+    r.sharpen = 18.0
+    move r
+}
+
+pub fn DevelopRecipe.dramatic_bw() -> DevelopRecipe {
+    let r = DevelopRecipe.neutral()
+    r.name = "Dramatic B&W"
+    r.exposure = 0.10
+    r.contrast = 42.0
+    r.highlights = -40.0
+    r.shadows = 20.0
+    r.saturation = -100.0
+    r.tone_curve = ToneCurve.s_curve(0.12)
+    r.vignette = -30.0
+    r.sharpen = 32.0
+    move r
+}
+
+pub fn DevelopRecipe.preset_by_name(name: str) -> DevelopRecipe {
+    if name == "golden" || name == "golden_hour" {
+        return DevelopRecipe.golden_hour()
+    }
+    if name == "vivid" || name == "vivid_landscape" {
+        return DevelopRecipe.vivid_landscape()
+    }
+    if name == "moody" || name == "moody_cinema" {
+        return DevelopRecipe.moody_cinema()
+    }
+    if name == "bw" || name == "dramatic_bw" {
+        return DevelopRecipe.dramatic_bw()
+    }
+    DevelopRecipe.neutral()
+}
+
+pub fn recipe_to_json(r: DevelopRecipe) -> str {
+    std.json.encode<DevelopRecipe>(r)
+}
+
+pub fn recipe_from_json(raw: str) -> DevelopRecipe fails { std.json.Bad } {
+    std.json.decode<DevelopRecipe>(raw)?
+}

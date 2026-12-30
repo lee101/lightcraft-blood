@@ -1,0 +1,136 @@
+namespace lightcraft_blood
+
+/// One recorded recipe snapshot on the undo/redo stack.
+@derive(std.Eq, std.Json)
+pub struct HistoryEntry {
+    pub label: str,
+    pub recipe: DevelopRecipe,
+    pub rev: u64,
+}
+
+/// Bounded linear undo/redo history stack with clean/dirty save-point tracking.
+pub struct EditHistory {
+    pub current: DevelopRecipe,
+    pub current_rev: u64,
+    pub saved_rev: u64,
+    pub max_entries: u64,
+    pub undo_stack: Vec<HistoryEntry>,
+    pub redo_stack: Vec<HistoryEntry>,
+}
+
+pub fn EditHistory.new(move initial: DevelopRecipe) -> EditHistory {
+    EditHistory.with_limit(move initial, 256)
+}
+
+pub fn EditHistory.with_limit(move initial: DevelopRecipe, max_entries: u64) -> EditHistory {
+    EditHistory {
+        current: move initial,
+        current_rev: 1,
+        saved_rev: 1,
+        max_entries: if max_entries == 0 { 1 } else { max_entries },
+        undo_stack: Vec.new<HistoryEntry>(),
+        redo_stack: Vec.new<HistoryEntry>(),
+    }
+}
+
+pub fn EditHistory.can_undo(h: EditHistory) -> bool {
+    h.undo_stack.len() > 0
+}
+
+pub fn EditHistory.can_redo(h: EditHistory) -> bool {
+    h.redo_stack.len() > 0
+}
+
+pub fn EditHistory.undo_len(h: EditHistory) -> u64 {
+    h.undo_stack.len()
+}
+
+pub fn EditHistory.redo_len(h: EditHistory) -> u64 {
+    h.redo_stack.len()
+}
+
+pub fn EditHistory.is_dirty(h: EditHistory) -> bool {
+    h.current_rev != h.saved_rev
+}
+
+pub fn EditHistory.mark_saved(mut h: EditHistory) {
+    h.saved_rev = h.current_rev
+}
+
+pub fn EditHistory.undo_label(h: EditHistory) -> Option<str> {
+    let n = h.undo_stack.len()
+    if n == 0 {
+        return .None
+    }
+    .Some(h.undo_stack[n - 1].label.clone())
+}
+
+pub fn EditHistory.redo_label(h: EditHistory) -> Option<str> {
+    let n = h.redo_stack.len()
+    if n == 0 {
+        return .None
+    }
+    .Some(h.redo_stack[n - 1].label.clone())
+}
+
+/// Push a new edit state, clearing redo history and enforcing `max_entries`.
+pub fn EditHistory.push(mut h: EditHistory, label: str, move next_recipe: DevelopRecipe) {
+    let prev = std.mem.replace(mut h.current, move next_recipe)
+    let prev_rev = h.current_rev
+    h.current_rev += 1
+    h.undo_stack.push(HistoryEntry {
+        label: label.clone(),
+        recipe: move prev,
+        rev: prev_rev,
+    })
+    h.redo_stack.clear()
+    if h.undo_stack.len() > h.max_entries {
+        let trimmed = Vec.with_capacity<HistoryEntry>(h.max_entries)
+        let drop_n = h.undo_stack.len() - h.max_entries
+        let i = drop_n
+        while i < h.undo_stack.len() {
+            trimmed.push(HistoryEntry {
+                label: h.undo_stack[i].label.clone(),
+                recipe: h.undo_stack[i].recipe.clone_recipe(),
+                rev: h.undo_stack[i].rev,
+            })
+            i += 1
+        }
+        h.undo_stack = move trimmed
+    }
+}
+
+/// Undo the most recent edit, returning its label if successful.
+pub fn EditHistory.undo(mut h: EditHistory) -> Option<str> {
+    let entry = h.undo_stack.pop() catch { std.NotFound { .. } => { return .None } }
+    let lbl = entry.label.clone()
+    let prev_cur = std.mem.replace(mut h.current, move entry.recipe)
+    let prev_rev = h.current_rev
+    h.current_rev = entry.rev
+    h.redo_stack.push(HistoryEntry {
+        label: lbl.clone(),
+        recipe: move prev_cur,
+        rev: prev_rev,
+    })
+    .Some(move lbl)
+}
+
+/// Redo the most recently undone edit, returning its label if successful.
+pub fn EditHistory.redo(mut h: EditHistory) -> Option<str> {
+    let entry = h.redo_stack.pop() catch { std.NotFound { .. } => { return .None } }
+    let lbl = entry.label.clone()
+    let prev_cur = std.mem.replace(mut h.current, move entry.recipe)
+    let prev_rev = h.current_rev
+    h.current_rev = entry.rev
+    h.undo_stack.push(HistoryEntry {
+        label: lbl.clone(),
+        recipe: move prev_cur,
+        rev: prev_rev,
+    })
+    .Some(move lbl)
+}
+
+/// Reset to neutral recipe while keeping the reset itself undoable.
+pub fn EditHistory.reset_to_neutral(mut h: EditHistory) {
+    h.push("Reset All", DevelopRecipe.neutral())
+}
